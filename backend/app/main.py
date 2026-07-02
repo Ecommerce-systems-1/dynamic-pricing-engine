@@ -1,35 +1,47 @@
-import asyncio
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-from slowapi import _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-from app.database import Database
+from fastapi.middleware.cors import CORSMiddleware
+import redis.asyncio as aioredis
+from .routers import prices, simulate
 
-limiter = Limiter(key_func=get_remote_address)
-db = Database()
+_redis_client = None
+
+
+def get_redis():
+    return _redis_client
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await db.init()
-    app.state.db = db
+    global _redis_client
+    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379")
+    _redis_client = aioredis.from_url(redis_url, decode_responses=False)
     yield
-    await db.close()
+    if _redis_client:
+        await _redis_client.aclose()
 
-app = FastAPI(lifespan=lifespan)
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+app = FastAPI(title="Dynamic Pricing Engine", version="1.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.include_router(prices.router)
+app.include_router(simulate.router)
+
 
 @app.get("/health")
-@app.get("/api/health")
-def health():
-    return {"status": "ok"}
+async def health_check():
+    redis_status = "disconnected"
+    if _redis_client:
+        try:
+            await _redis_client.ping()
+            redis_status = "connected"
+        except Exception:
+            pass
+    return {"status": "ok", "redis": redis_status}
 
-frontend_out = Path("frontend/out")
-if frontend_out.exists():
-    app.mount("/", StaticFiles(directory=str(frontend_out), html=True), name="static")
+
+_static = os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "out")
+if os.path.isdir(_static):
+    app.mount("/", StaticFiles(directory=_static, html=True), name="static")
